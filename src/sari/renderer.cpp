@@ -3,11 +3,10 @@
 #include "renderer.h"
 #include "display_driver.h"
 
-// Create tft screen
+// Native RGB panel; LGFX is a software sprite canvas.
 LGFX tft;
 
-// Create sprites
-LGFX_Sprite sMainSprite;
+// Sprites
 LGFX_Sprite sADI_BALL;               // ADI BALL
 LGFX_Sprite sADI_BEZEL_STATIC;       // ADI BEZEL STATIC
 LGFX_Sprite sADI_BEZEL_OUTER;        // ADI BEZEL OUTER
@@ -144,10 +143,6 @@ constexpr int clipOffFlagWidth = 60;
 constexpr int clipOffFlagHeight = 170;
 
 void createSprites() {
-  sMainSprite.setPsram(true);
-  sMainSprite.setColorDepth(colorDepth);
-  sMainSprite.createSprite(480, 480);
-
   sADI_BALL.setPsram(true);
   sADI_BALL.setColorDepth(colorDepth);
   sADI_BALL.createFromBmp(LittleFS, "/Ball_big.bmp");
@@ -218,15 +213,11 @@ void createSprites() {
   sADI_BEZEL_OUTER.pushSprite(&sOFF_FLAG_CLIPPED, -clipOffFlagX, -clipOffFlagY);
 }
 
-void initRenderer() {
-  panel_power_and_reset();
-  st7701_init_rgb565();
+static bool forceFullRedraw = true;
 
-  tft.begin();
-  tft.setColorDepth(colorDepth);
-  tft.setSwapBytes(false);
+void initRenderer() {
+  tft.init();
   tft.setRotation(0);
-  tft.fillScreen(TFT_BLACK);
 
   LittleFS.begin(true);
   createSprites();
@@ -234,6 +225,21 @@ void initRenderer() {
   sBANK_INDICATOR.setPivot(sBANK_INDICATOR.width() / 2, 160);
   sADI_OFF_FLAG.setPivot(8, 10);
 }
+
+void invalidateFullRedraw() { forceFullRedraw = true; }
+
+void present(PresentTiming* timing) {
+  LGFX::PresentTiming native{};
+  tft.present(timing ? &native : nullptr);
+  if (timing) {
+    timing->copyUs = native.copyUs;
+    timing->waitUs = native.waitUs;
+    timing->submittedUs = native.submittedUs;
+  }
+}
+
+void runColorTest() { tft.colorTest(); }
+void setDisplayBrightnessRaw(uint8_t value) { tft.setBrightness(value); }
 
 class FPSCounter {
 private:
@@ -262,7 +268,8 @@ public:
   std::uint32_t getFPS() const { return fps; }
 };
 
-void render(SaiMessage message) {
+void render(SaiMessage message, RenderTiming* timing) {
+  const uint32_t drawStarted = timing ? micros() : 0;
   const int slipBallX = map(message.slipBall, 0, 65535, 190, 265), slipBallY = 413;
   const int turnRateX = map(message.rateOfTurn, 0, 65535, 200, 264), turnRateY = 447;
   const int ballOffset = map(message.pitch, 0, 65535, 930, 0);
@@ -276,7 +283,8 @@ void render(SaiMessage message) {
   const int bankIndicatorAngle = map(message.bank, 0, 65535, -180, 180);
   const int offFlagX = 432, offFlagY = 120;
 
-  bool needsFullRedraw = false;
+  bool needsFullRedraw = forceFullRedraw;
+  forceFullRedraw = false;
   static int prevAdiOffFlagAngle = -1;
   const int adiOffFlagAngle = message.attWarningFlag == 0 ? 0 : 30;
   bool needsRedrawOffFlag = prevAdiOffFlagAngle != adiOffFlagAngle;
@@ -285,45 +293,43 @@ void render(SaiMessage message) {
     needsFullRedraw = true;
   }
 
-  tft.startWrite();
-
-  sMainSprite.setClipRect(clipX, clipY, clipWidth, clipHeight);
+  tft.setClipRect(clipX, clipY, clipWidth, clipHeight);
   sADI_BALL.setPivot(sADI_BALL.width() / 2, ballOffset);
-  sADI_BALL.pushRotateZoom(&sMainSprite, ballX, ballY, ballAngle, 1, 1);
+  sADI_BALL.pushRotateZoom(&tft, ballX, ballY, ballAngle, 1, 1);
 
   if (needsFullRedraw) {
-    sMainSprite.clearClipRect();
-    sADI_BEZEL_STATIC.pushSprite(&sMainSprite, -1, -1, transparentColor);
+    tft.clearClipRect();
+    sADI_BEZEL_STATIC.pushSprite(&tft, -1, -1, transparentColor);
   } else {
-    pushWithOpaqueSpans(sMainSprite, sBEZEL_CLIPPED, clipX - 1, clipY - 1);
+    pushWithOpaqueSpans(tft, sBEZEL_CLIPPED, clipX - 1, clipY - 1);
   }
 
-  sADI_WINGS.pushSprite(&sMainSprite, wingsX, wingsY, transparentColor);
-  sILS_POINTER_H.pushSprite(&sMainSprite, pointerHorX, pointerHorY, transparentColor);
-  sILS_POINTER_V.pushSprite(&sMainSprite, pointerVerX, pointerVerY, transparentColor);
-  sBANK_INDICATOR.pushRotateZoom(&sMainSprite, bankIndicatorX, bankIndicatorY, bankIndicatorAngle, 1, 1, transparentColor);
+  sADI_WINGS.pushSprite(&tft, wingsX, wingsY, transparentColor);
+  sILS_POINTER_H.pushSprite(&tft, pointerHorX, pointerHorY, transparentColor);
+  sILS_POINTER_V.pushSprite(&tft, pointerVerX, pointerVerY, transparentColor);
+  sBANK_INDICATOR.pushRotateZoom(&tft, bankIndicatorX, bankIndicatorY, bankIndicatorAngle, 1, 1, transparentColor);
 
   static FPSCounter fpsCounter;
-  fpsCounter.show(sMainSprite, 100, 100);
+  fpsCounter.show(tft, 100, 100);
 
-  sMainSprite.setClipRect(clipBottomX, clipBottomY, clipBottomWidth, clipBottomHeight);
-  sBOTTOM_CLIPPED.pushSprite(&sMainSprite, clipBottomX, clipBottomY, transparentColor);
-  sADI_SLIP_BALL.pushSprite(&sMainSprite, slipBallX, slipBallY, transparentColor);
-  sTURN_RATE.pushSprite(&sMainSprite, turnRateX, turnRateY, transparentColor);
+  tft.setClipRect(clipBottomX, clipBottomY, clipBottomWidth, clipBottomHeight);
+  sBOTTOM_CLIPPED.pushSprite(&tft, clipBottomX, clipBottomY, transparentColor);
+  sADI_SLIP_BALL.pushSprite(&tft, slipBallX, slipBallY, transparentColor);
+  sTURN_RATE.pushSprite(&tft, turnRateX, turnRateY, transparentColor);
 
-  sMainSprite.clearClipRect();
-  sADI_OFF_FLAG.pushRotateZoom(&sMainSprite, offFlagX, offFlagY, adiOffFlagAngle, 1, 1, transparentColor);
-  sMainSprite.setClipRect(clipOffFlagX, clipOffFlagY, clipOffFlagWidth, clipOffFlagHeight);
-  sOFF_FLAG_CLIPPED.pushSprite(&sMainSprite, clipOffFlagX, clipOffFlagY, transparentColor);
+  tft.clearClipRect();
+  sADI_OFF_FLAG.pushRotateZoom(&tft, offFlagX, offFlagY, adiOffFlagAngle, 1, 1, transparentColor);
+  tft.setClipRect(clipOffFlagX, clipOffFlagY, clipOffFlagWidth, clipOffFlagHeight);
+  sOFF_FLAG_CLIPPED.pushSprite(&tft, clipOffFlagX, clipOffFlagY, transparentColor);
 
-  sMainSprite.clearClipRect();
+  tft.clearClipRect();
   if (needsFullRedraw) {
-    sADI_BEZEL_OUTER.pushSprite(&sMainSprite, -1, -1, transparentColor);
+    sADI_BEZEL_OUTER.pushSprite(&tft, -1, -1, transparentColor);
   }
 
-  sMainSprite.pushSprite(&tft, 0, 0);
-
-  tft.endWrite();
+  if (timing) {
+    timing->drawUs = micros() - drawStarted;
+  }
 
   fpsCounter.update();
 }

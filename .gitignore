@@ -12,3 +12,6 @@
 /firmware/
 /previews/
 idf_component.yml.orig
+sdkconfig*
+managed_components/
+.dummy/
