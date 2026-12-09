@@ -4,7 +4,7 @@
 #include "tape_masks.h"
 
 #include <stdint.h>
-#include <string.h>
+#include <stdlib.h>
 
 namespace {
 constexpr int32_t kDisplayWidth = 172;
@@ -14,11 +14,11 @@ constexpr int32_t kTapeBandX = 56;
 constexpr int32_t kTapeBandWidth = 84;
 constexpr int32_t kTapeWidth = kTapeBandWidth;
 constexpr int32_t kCompassCycleHeight = 1120;
-constexpr int32_t kTapeHeight = TAPE_LABEL_MASK_HEIGHT;
+static_assert(kTapeWidth == TAPE_MASK_WIDTH && kCompassCycleHeight <= TAPE_LABEL_MASK_HEIGHT,
+              "The label mask must cover one compass cycle");
 constexpr int32_t kNorthY = 561;
 constexpr int32_t kFlushRows = 16;
 constexpr uint16_t kBackgroundColor = 0x1082;
-constexpr uint16_t kMarkColor = 0xffff;
 constexpr uint16_t kLubberLineColor = 0xdedb;
 constexpr int32_t kLubberLineHalfThickness = 1;
 constexpr int32_t kLubberLineRows = kLubberLineHalfThickness * 2 + 1;
@@ -27,8 +27,12 @@ constexpr int32_t kPerspectiveTopPullPx = 12;
 constexpr int32_t kTickStartX = 13;
 constexpr int32_t kTickFiveDegreeEndX = 22;
 constexpr int32_t kTickEndX = 28;
-constexpr int32_t kTickThinHalfWidth = 1;
-constexpr int32_t kTickThickHalfWidth = 2;
+constexpr int32_t kSubpixelBits = 8;
+constexpr int32_t kPixel = 1 << kSubpixelBits;
+constexpr int32_t kTickCount = 72;
+constexpr int32_t kCycle = kCompassCycleHeight * kPixel;
+constexpr int32_t kTickThinHalfWidth = 3 * kPixel / 2;
+constexpr int32_t kTickThickHalfWidth = 13 * kPixel / 6;
 
 uint16_t frameBuffer[kTapeBandWidth * kDisplayHeight];
 uint16_t clearBuffer[kDisplayWidth * kFlushRows];
@@ -36,35 +40,9 @@ uint16_t lubberLineBuffer[kDisplayWidth * kLubberLineRows];
 
 int32_t centerYForHeadingCentiDegrees(uint32_t headingCentiDegrees) {
   const uint32_t normalized = headingCentiDegrees % 36000;
-  const int32_t distanceFromNorth = ((36000 - normalized) % 36000) * kCompassCycleHeight / 36000;
-  return kNorthY + distanceFromNorth;
-}
-
-int32_t edgeFactorForDisplayY(int32_t y) {
-  const int32_t centerDistance = abs(y - kDisplayCenterY);
-  return centerDistance * centerDistance * 1000 / (kDisplayCenterY * kDisplayCenterY);
-}
-
-int32_t wrapHeight(int32_t value, int32_t height) {
-  while (value < 0) {
-    value += height;
-  }
-  while (value >= height) {
-    value -= height;
-  }
-
-  return value;
-}
-
-int32_t perspectiveHeadingOffset(int32_t displayY, int32_t sourceX) {
-  const int32_t topWeight = (kTapeWidth - 1 - sourceX) * 1000 / (kTapeWidth - 1);
-  return (kDisplayCenterY - displayY) * kPerspectiveTopPullPx * topWeight / (kDisplayCenterY * 1000);
-}
-
-uint8_t maskAlpha4(const uint8_t *mask, int32_t width, int32_t x, int32_t y) {
-  const int32_t index = y * width + x;
-  const uint8_t packed = mask[index / 2];
-  return (index & 1) ? (packed & 0x0f) : (packed >> 4);
+  const uint32_t distanceFromNorth = (36000 - normalized) % 36000;
+  const int32_t offset = (distanceFromNorth * static_cast<uint64_t>(kCycle) + 18000) / 36000;
+  return kNorthY * kPixel + offset;
 }
 
 uint8_t labelAlpha4(int32_t x, int32_t y) {
@@ -72,94 +50,90 @@ uint8_t labelAlpha4(int32_t x, int32_t y) {
     return 0;
   }
 
-  return maskAlpha4(standbyCompassLabelMask4, TAPE_MASK_WIDTH, x, wrapHeight(y, kCompassCycleHeight));
+  const int32_t index = y * kTapeWidth + x;
+  const uint8_t packed = standbyCompassLabelMask4[index / 2];
+  return (index & 1) ? (packed & 0x0f) : (packed >> 4);
 }
 
-uint8_t lightenedLabelAlpha4(int32_t x, int32_t y) {
-  const uint8_t alpha = labelAlpha4(x, y);
-  if (alpha == 0) {
+int32_t labelCoverage(int32_t sourceX, int32_t sourceY) {
+  // Interpolate the mask in tape space. The next row after the seam is row zero.
+  const int32_t x = sourceX >> kSubpixelBits;
+  const int32_t y = sourceY >> kSubpixelBits;
+  const int32_t nextY = (y + 1 == kCompassCycleHeight) ? 0 : y + 1;
+  const int32_t fx = sourceX & (kPixel - 1);
+  const int32_t fy = sourceY & (kPixel - 1);
+  const int32_t upper = labelAlpha4(x, y) * (kPixel - fx) + labelAlpha4(x + 1, y) * fx;
+  const int32_t lower = labelAlpha4(x, nextY) * (kPixel - fx) + labelAlpha4(x + 1, nextY) * fx;
+  return (upper * (kPixel - fy) + lower * fy + 15 * kPixel / 2) / (15 * kPixel);
+}
+
+int32_t pixelCoverage(int32_t distanceToEdge) {
+  const int32_t coverage = distanceToEdge + kPixel / 2;
+  if (coverage <= 0) {
+    return 0;
+  }
+  return coverage >= kPixel ? kPixel : coverage;
+}
+
+int32_t tickCoverage(int32_t sourceX, int32_t sourceY) {
+  if (sourceX <= (kTickStartX - 1) * kPixel || sourceX >= (kTickEndX + 1) * kPixel) {
     return 0;
   }
 
-  const bool edgePixel =
-      labelAlpha4(x - 1, y) == 0 ||
-      labelAlpha4(x + 1, y) == 0 ||
-      labelAlpha4(x, y - 1) == 0 ||
-      labelAlpha4(x, y + 1) == 0;
-
-  return edgePixel ? 9 : alpha;
+  // Keep tick centers evenly spaced, including the tick across the north seam.
+  const int32_t position = sourceY + (kCompassCycleHeight - kNorthY) * kPixel;
+  const int32_t tickPosition = position * kTickCount;
+  const int32_t tickIndex = (tickPosition + kCycle / 2) / kCycle;
+  const int32_t distance = abs(tickPosition - tickIndex * kCycle) / kTickCount;
+  const int32_t halfWidth = (tickIndex % 6 == 0) ? kTickThickHalfWidth : kTickThinHalfWidth;
+  const int32_t vertical = pixelCoverage(halfWidth - distance);
+  const int32_t tickEndX = (tickIndex % 2 == 0) ? kTickEndX : kTickFiveDegreeEndX;
+  const int32_t fromStart = sourceX - (kTickStartX * kPixel - kPixel / 2);
+  const int32_t fromEnd = tickEndX * kPixel + kPixel / 2 - sourceX;
+  const int32_t horizontal = pixelCoverage(fromStart < fromEnd ? fromStart : fromEnd);
+  return (vertical * horizontal + kPixel / 2) >> kSubpixelBits;
 }
 
-uint16_t blend565(uint16_t background, uint16_t foreground, uint8_t alpha4) {
-  if (alpha4 == 0) {
-    return background;
-  }
-  if (alpha4 >= 15) {
-    return foreground;
-  }
-
-  const uint16_t bgR = (background >> 11) & 0x1f;
-  const uint16_t bgG = (background >> 5) & 0x3f;
-  const uint16_t bgB = background & 0x1f;
-  const uint16_t fgR = (foreground >> 11) & 0x1f;
-  const uint16_t fgG = (foreground >> 5) & 0x3f;
-  const uint16_t fgB = foreground & 0x1f;
-  const uint16_t r = (bgR * (15 - alpha4) + fgR * alpha4) / 15;
-  const uint16_t g = (bgG * (15 - alpha4) + fgG * alpha4) / 15;
-  const uint16_t b = (bgB * (15 - alpha4) + fgB * alpha4) / 15;
+uint16_t markColor(int32_t coverage) {
+  constexpr int32_t bgR = (kBackgroundColor >> 11) & 0x1f;
+  constexpr int32_t bgG = (kBackgroundColor >> 5) & 0x3f;
+  constexpr int32_t bgB = kBackgroundColor & 0x1f;
+  const uint16_t r = bgR + (((31 - bgR) * coverage + kPixel / 2) >> kSubpixelBits);
+  const uint16_t g = bgG + (((63 - bgG) * coverage + kPixel / 2) >> kSubpixelBits);
+  const uint16_t b = bgB + (((31 - bgB) * coverage + kPixel / 2) >> kSubpixelBits);
   return (r << 11) | (g << 5) | b;
-}
-
-uint8_t tickAlpha4(int32_t sourceX, int32_t sourceY) {
-  const int32_t position = wrapHeight(sourceY - kNorthY, kCompassCycleHeight);
-  const int32_t tickIndex = (position * 72 + (kCompassCycleHeight / 2)) / kCompassCycleHeight;
-  const int32_t wrappedTickIndex = tickIndex % 72;
-  const int32_t tickY = wrappedTickIndex * kCompassCycleHeight / 72;
-  int32_t distance = abs(position - tickY);
-  if (distance > (kCompassCycleHeight / 2)) {
-    distance = kCompassCycleHeight - distance;
-  }
-
-  const bool labeledTick = (wrappedTickIndex % 6) == 0;
-  const bool tenDegreeTick = (wrappedTickIndex % 2) == 0;
-  const int32_t tickEndX = tenDegreeTick ? kTickEndX : kTickFiveDegreeEndX;
-  const int32_t halfWidth = labeledTick ? kTickThickHalfWidth : kTickThinHalfWidth;
-
-  if (sourceX < kTickStartX || sourceX > tickEndX || distance > halfWidth) {
-    return 0;
-  }
-
-  if (distance == halfWidth && halfWidth > 1) {
-    return 10;
-  }
-  return 15;
-}
-
-uint16_t sampleTapePixel(int32_t sourceX, int32_t sourceY) {
-  if (sourceX < 0 || sourceX >= kTapeWidth) {
-    return kBackgroundColor;
-  }
-
-  const uint8_t labelAlpha = lightenedLabelAlpha4(sourceX, sourceY);
-  const uint8_t markAlpha = tickAlpha4(sourceX, sourceY);
-  const uint8_t alpha = labelAlpha > markAlpha ? labelAlpha : markAlpha;
-  return blend565(kBackgroundColor, kMarkColor, alpha);
 }
 
 void drawTapeCrop(int32_t topY) {
   for (int32_t y = 0; y < kDisplayHeight; y++) {
     uint16_t *target = &frameBuffer[y * kTapeBandWidth];
-    const int32_t topInset = kTrapezoidTopInsetPx * edgeFactorForDisplayY(y) / 1000;
-    const int32_t projectedHeight = kTapeBandWidth - topInset;
+    const int32_t centerDistance = kDisplayCenterY - y;
+    const int32_t inset = kTrapezoidTopInsetPx * kPixel * centerDistance * centerDistance /
+                         (kDisplayCenterY * kDisplayCenterY);
+    const int32_t projectedWidth = kTapeBandWidth * kPixel - inset;
+    const int32_t sourceStep = kTapeWidth * kPixel * kPixel * kPixel / projectedWidth;
+    const int32_t perspectivePull = centerDistance * kPerspectiveTopPullPx * kPixel / kDisplayCenterY;
+    const int32_t startX = (inset + kPixel - 1) >> kSubpixelBits;
+    const int32_t tapeY = topY + y * kPixel;
 
-    for (int32_t x = 0; x < kTapeBandWidth; x++) {
-      if (x < topInset) {
-        target[x] = kBackgroundColor;
-      } else {
-        const int32_t sourceX = (x - topInset) * kTapeWidth / projectedHeight;
-        const int32_t sourceY = topY + y + perspectiveHeadingOffset(y, sourceX);
-        target[x] = sampleTapePixel(sourceX, sourceY);
+    for (int32_t x = 0; x < startX; x++) {
+      target[x] = kBackgroundColor;
+    }
+
+    // Keep extra precision in the horizontal step so rounding does not accumulate.
+    int32_t sourcePosition = (startX * kPixel - inset) * sourceStep / kPixel;
+    for (int32_t x = startX; x < kTapeBandWidth; x++, sourcePosition += sourceStep) {
+      const int32_t sourceX = sourcePosition >> kSubpixelBits;
+      int32_t sourceY = tapeY + perspectivePull * ((kTapeWidth - 1) * kPixel - sourceX) /
+                                   ((kTapeWidth - 1) * kPixel);
+      // The visible crop spans less than one cycle on either side of the seam.
+      if (sourceY >= kCycle) {
+        sourceY -= kCycle;
       }
+
+      const int32_t label = labelCoverage(sourceX, sourceY);
+      const int32_t tick = tickCoverage(sourceX, sourceY);
+      target[x] = markColor(label > tick ? label : tick);
     }
   }
 }
@@ -243,7 +217,7 @@ void Renderer_UpdateHeadingRaw(uint16_t headingRaw) {
 }
 
 void Renderer_UpdateHeadingCentiDegrees(uint32_t headingCentiDegrees) {
-  const int32_t topY = centerYForHeadingCentiDegrees(headingCentiDegrees) - kDisplayCenterY;
+  const int32_t topY = centerYForHeadingCentiDegrees(headingCentiDegrees) - kDisplayCenterY * kPixel;
   drawTapeCrop(topY);
   drawLubberLineOnTape();
   flushFrameBuffer();

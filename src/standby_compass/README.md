@@ -1,5 +1,13 @@
 # Standby Compass
 
+## Demo modes
+
+The compass starts in simulator mode. With the firmware running, tap `BOOT` to cycle modes.
+
+1. **Motion demo.** Set the board down while the acrylic-edge RGB light is amber. After it turns green, turn the board left and right about a vertical axis to move the tape. Keep it still when entering this mode again to reset the relative heading to north. The IMU tracks relative turns, so the heading can drift over time.
+2. **Sweep demo.** The tape advances continuously at 30° per second.
+3. **Simulator.** The tape returns to the latest ESP-NOW heading.
+
 ## Uploading
 
 The display board uses native USB instead of a separate USB-UART bridge. If upload fails with:

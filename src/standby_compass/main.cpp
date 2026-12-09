@@ -5,6 +5,7 @@
 #include <lvgl.h>
 #include "LVGL_Driver.h"
 #include "message.h"
+#include "motion_demo.h"
 #include "renderer.h"
 
 static volatile uint16_t brightness = 0;
@@ -13,8 +14,11 @@ static volatile bool dirty = true;
 static volatile bool brightnessDirty = true;
 static uint32_t lastFrameUs = 0;
 static const uint32_t FRAME_INTERVAL_US = 33333;  // ~30 FPS
-static const bool kTestLoopEnabled = false;
-static const uint32_t kTestHeadingRawPerSecond = 5461; // ~30 degrees/second
+static const uint32_t kSweepPeriodUs = 12000000;  // 30 degrees/second
+static const uint8_t kBootButton = 0;
+enum class Mode { Simulator, Motion, Sweep };
+static Mode mode = Mode::Simulator;
+static uint32_t sweepElapsedUs = 0;
 static const uint8_t kMinimumBacklight = 10;
 static const uint8_t kMaximumBacklight = 80;
 
@@ -64,8 +68,54 @@ static void initEspNowClient() {
   });
 }
 
+static void updateModeButton(uint32_t nowUs) {
+  static bool lastPressed = false;
+  static bool stablePressed = false;
+  static uint32_t lastChangeUs = 0;
+  const bool pressed = digitalRead(kBootButton) == LOW;
+  if (pressed != lastPressed) {
+    lastPressed = pressed;
+    lastChangeUs = nowUs;
+  }
+  if (pressed == stablePressed || nowUs - lastChangeUs < 25000) {
+    return;
+  }
+  stablePressed = pressed;
+  if (!pressed) {
+    return;
+  }
+
+  lastFrameUs = nowUs;
+  switch (mode) {
+  case Mode::Simulator:
+    if (MotionDemo::begin()) {
+      mode = Mode::Motion;
+      Renderer_UpdateHeading(0);
+      Serial.println("Motion demo: hold the board still to zero the gyro");
+      break;
+    }
+    Serial.println("QMI8658 unavailable. Starting sweep demo.");
+    [[fallthrough]];
+  case Mode::Motion:
+    if (mode == Mode::Motion) {
+      MotionDemo::end();
+    }
+    mode = Mode::Sweep;
+    sweepElapsedUs = 0;
+    Serial.println("Sweep demo");
+    break;
+  case Mode::Sweep:
+    mode = Mode::Simulator;
+    dirty = true;
+    Serial.println("Simulator heading");
+    break;
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  pinMode(kBootButton, INPUT_PULLUP);
+  MotionDemo::clearStatusLed();
 
   delay(1000);
   LCD_Backlight = kMinimumBacklight;
@@ -74,14 +124,13 @@ void setup() {
   Renderer_Init();
   lastFrameUs = micros();
 
-  if (!kTestLoopEnabled) {
-    initEspNowClient();
-  }
+  initEspNowClient();
 }
 
 void loop() {
+  updateModeButton(micros());
   const uint32_t now = micros();
-  const bool frameDue = (now - lastFrameUs) >= FRAME_INTERVAL_US;
+  const uint32_t elapsedUs = now - lastFrameUs;
 
   if (brightnessDirty) {
     noInterrupts();
@@ -92,23 +141,31 @@ void loop() {
     setCompassBrightness(b);
   }
 
-  if (kTestLoopEnabled && frameDue) {
-    lastFrameUs += FRAME_INTERVAL_US;
-
-    static uint32_t testHeadingRaw = 0;
-    testHeadingRaw = (testHeadingRaw + (kTestHeadingRawPerSecond / 30)) & 0xffff;
-    Renderer_UpdateHeadingRaw((uint16_t)testHeadingRaw);
+  if (elapsedUs < FRAME_INTERVAL_US || (mode == Mode::Simulator && !dirty)) {
     return;
   }
+  lastFrameUs = now;
 
-  if (dirty && frameDue) {
-    lastFrameUs += FRAME_INTERVAL_US;
-
+  switch (mode) {
+  case Mode::Motion: {
+    uint32_t headingCentiDegrees;
+    if (MotionDemo::update(now, headingCentiDegrees)) {
+      Renderer_UpdateHeadingCentiDegrees(headingCentiDegrees);
+    }
+    break;
+  }
+  case Mode::Sweep:
+    sweepElapsedUs = (sweepElapsedUs + elapsedUs) % kSweepPeriodUs;
+    Renderer_UpdateHeadingCentiDegrees(sweepElapsedUs * 3 / 1000);
+    break;
+  case Mode::Simulator: {
     noInterrupts();
     const uint16_t h = headingRaw;
     dirty = false;
     interrupts();
 
     Renderer_UpdateHeadingRaw(h);
+    break;
+  }
   }
 }
